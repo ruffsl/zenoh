@@ -469,11 +469,12 @@ impl<'a> AdvancedPublisher<'a> {
                     ))
                 } else {
                     let mut last_seqnum = 0;
-                    let publisher = conf
-                        .session
-                        .declare_publisher(&key_expr / &suffix)
-                        .congestion_control(CongestionControl::Block)
-                        .wait()?;
+                    let publisher = Arc::new(
+                        conf.session
+                            .declare_publisher(&key_expr / &suffix)
+                            .congestion_control(CongestionControl::Block)
+                            .wait()?,
+                    );
                     Some(TerminatableTask::spawn_abortable(
                         ZRuntime::Net,
                         async move {
@@ -481,7 +482,15 @@ impl<'a> AdvancedPublisher<'a> {
                                 tokio::time::sleep(period).await;
                                 let seqnum = seqnum.load(Ordering::Relaxed);
                                 if seqnum > last_seqnum {
-                                    let _ = publisher.put(z_serialize(&(seqnum - 1))).await;
+                                    // A put with CongestionControl::Block runs synchronously and
+                                    // can wait up to wait_before_close on a congested link.
+                                    // Run it on a blocking thread so it does not stall the
+                                    // Net runtime's workers.
+                                    let publisher = publisher.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        publisher.put(z_serialize(&(seqnum - 1))).wait()
+                                    })
+                                    .await;
                                     last_seqnum = seqnum;
                                 }
                             }

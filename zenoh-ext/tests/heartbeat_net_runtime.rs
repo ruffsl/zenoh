@@ -204,7 +204,9 @@ async fn test_advanced_sporadic_heartbeat_does_not_block_net_runtime() {
     let linked = rx.recv_timeout(LINK_BOUND);
 
     // Clean up before asserting, so a failure does not leave sessions behind.
+    // Close B before the proxy, so that B does not keep retrying a dead endpoint.
     stop.store(true, Ordering::SeqCst);
+    ztimeout!(session_b.close()).unwrap();
     proxy.close();
     let late = linked
         .is_err()
@@ -230,6 +232,5 @@ async fn test_advanced_sporadic_heartbeat_does_not_block_net_runtime() {
             );
         }
     }
-    ztimeout!(session_b.close()).unwrap();
     ztimeout!(session_a.close()).unwrap();
 }
