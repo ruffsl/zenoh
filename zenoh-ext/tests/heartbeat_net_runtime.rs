@@ -17,21 +17,21 @@
 //! This test lives in its own file (its own process) because the zenoh runtimes are
 //! process-global: while the bug is present, it stalls every session in the process.
 use std::{
-    io::{Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc,
     },
     thread,
     time::{Duration, Instant},
 };
 
+use common::{peer_config, StallingProxy};
 use zenoh::{internal::ztimeout, Wait};
-use zenoh_config::{EndPoint, EndPoints, WhatAmI};
 use zenoh_ext::{
     AdvancedPublisherBuilderExt, AdvancedSubscriberBuilderExt, MissDetectionConfig, RecoveryConfig,
 };
+
+mod common;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const KEY_EXPR: &str = "test/advanced/heartbeat/net_runtime";
@@ -43,96 +43,6 @@ const LINK_BOUND: Duration = Duration::from_millis(1500);
 // Larger than half a batch, so that each sample fills a batch on its own.
 const PAYLOAD_SIZE: usize = 40_000;
 
-/// A TCP proxy for a single connection. When `stalled` is set, it stops reading
-/// from `upstream` but keeps the socket open, like a peer that stops draining.
-struct StallingProxy {
-    port: u16,
-    stalled: Arc<AtomicBool>,
-    streams: Arc<Mutex<Vec<TcpStream>>>,
-}
-
-impl StallingProxy {
-    fn new(upstream_port: u16) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stalled = Arc::new(AtomicBool::new(false));
-        let streams = Arc::new(Mutex::new(Vec::new()));
-        let (s, st) = (stalled.clone(), streams.clone());
-        thread::spawn(move || {
-            let (downstream, _) = listener.accept().unwrap();
-            let upstream = TcpStream::connect(("127.0.0.1", upstream_port)).unwrap();
-            st.lock().unwrap().extend([
-                downstream.try_clone().unwrap(),
-                upstream.try_clone().unwrap(),
-            ]);
-            let (mut d_rx, mut u_tx) = (
-                downstream.try_clone().unwrap(),
-                upstream.try_clone().unwrap(),
-            );
-            thread::spawn(move || {
-                let _ = std::io::copy(&mut d_rx, &mut u_tx);
-            });
-            let (mut u_rx, mut d_tx) = (upstream, downstream);
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                if s.load(Ordering::SeqCst) {
-                    // Hold the socket open without reading from it.
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                match u_rx.read(&mut buf) {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => {
-                        if d_tx.write_all(&buf[..n]).is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-        });
-        Self {
-            port,
-            stalled,
-            streams,
-        }
-    }
-
-    fn stall(&self) {
-        self.stalled.store(true, Ordering::SeqCst);
-    }
-
-    fn close(&self) {
-        for s in self.streams.lock().unwrap().iter() {
-            let _ = s.shutdown(Shutdown::Both);
-        }
-    }
-}
-
-fn peer_config(listen: Option<&str>, connect: Option<&str>) -> zenoh::Config {
-    let mut c = zenoh::Config::default();
-    let _ = c.set_mode(Some(WhatAmI::Peer));
-    c.scouting.multicast.set_enabled(Some(false)).unwrap();
-    c.scouting.gossip.set_enabled(Some(false)).unwrap();
-    if let Some(l) = listen {
-        c.listen
-            .endpoints
-            .set(vec![l.parse::<EndPoint>().unwrap()])
-            .unwrap();
-    }
-    if let Some(e) = connect {
-        c.connect
-            .endpoints
-            .set(vec![e.parse::<EndPoints>().unwrap()])
-            .unwrap();
-    }
-    c.insert_json5(
-        "transport/link/tx/queue/congestion_control/block/wait_before_close",
-        &WAIT_BEFORE_CLOSE.as_micros().to_string(),
-    )
-    .unwrap();
-    c
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_advanced_sporadic_heartbeat_does_not_block_net_runtime() {
     zenoh_util::init_log_from_env_or("error");
@@ -141,12 +51,22 @@ async fn test_advanced_sporadic_heartbeat_does_not_block_net_runtime() {
     let endpoint_a = format!("tcp/127.0.0.1:{port_a}");
 
     // Session A: publisher with a sporadic heartbeat.
-    let session_a = ztimeout!(zenoh::open(peer_config(Some(&endpoint_a), None))).unwrap();
+    let session_a = ztimeout!(zenoh::open(peer_config(
+        Some(&endpoint_a),
+        None,
+        WAIT_BEFORE_CLOSE
+    )))
+    .unwrap();
 
     // Session B: subscriber with heartbeat recovery, linked to A through the proxy.
     let proxy = StallingProxy::new(port_a);
     let endpoint_proxy = format!("tcp/127.0.0.1:{}", proxy.port);
-    let session_b = ztimeout!(zenoh::open(peer_config(None, Some(&endpoint_proxy)))).unwrap();
+    let session_b = ztimeout!(zenoh::open(peer_config(
+        None,
+        Some(&endpoint_proxy),
+        WAIT_BEFORE_CLOSE
+    )))
+    .unwrap();
     let _sub = ztimeout!(session_b
         .declare_subscriber(KEY_EXPR)
         .callback(|_| {})
@@ -189,7 +109,7 @@ async fn test_advanced_sporadic_heartbeat_does_not_block_net_runtime() {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let start = Instant::now();
-        let session_c = zenoh::open(peer_config(None, Some(&endpoint_a)))
+        let session_c = zenoh::open(peer_config(None, Some(&endpoint_a), WAIT_BEFORE_CLOSE))
             .wait()
             .unwrap();
         while !session_c.info().peers_zid().wait().any(|z| z == zid_a) {
