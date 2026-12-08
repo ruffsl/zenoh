@@ -52,6 +52,11 @@ use crate::{
 
 pub(crate) static KE_PUB: &keyexpr = ke!("pub");
 
+// Sporadic heartbeat puts in flight in this process. Each can hold a blocking thread
+// of the Net runtime for as long as a congested link takes to drain or close, and
+// the link callbacks of new and closed links need those threads too.
+static SPORADIC_HEARTBEAT_PUTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 #[derive(Debug, PartialEq)]
 #[zenoh_macros::unstable]
 pub(crate) enum Sequencing {
@@ -480,14 +485,20 @@ impl<'a> AdvancedPublisher<'a> {
                         async move {
                             loop {
                                 tokio::time::sleep(period).await;
-                                let seqnum = seqnum.load(Ordering::Relaxed);
-                                if seqnum > last_seqnum {
+                                if seqnum.load(Ordering::Relaxed) > last_seqnum {
+                                    let Ok(permit) = SPORADIC_HEARTBEAT_PUTS.acquire().await else {
+                                        break;
+                                    };
+                                    // It may have changed again while waiting for the permit.
+                                    let seqnum = seqnum.load(Ordering::Relaxed);
                                     // A put with CongestionControl::Block runs synchronously and
                                     // can wait up to wait_before_close on a congested link.
                                     // Run it on a blocking thread so it does not stall the
                                     // Net runtime's workers.
                                     let publisher = publisher.clone();
                                     let _ = tokio::task::spawn_blocking(move || {
+                                        // Held until the put returns, even if this task is aborted.
+                                        let _permit = permit;
                                         publisher.put(z_serialize(&(seqnum - 1))).wait()
                                     })
                                     .await;
